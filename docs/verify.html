@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Verifikasi tanda tangan digital ECDSA pada dokumen PDF.">
+  <title>Verifikasi Tanda Tangan Digital ECDSA</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #1a202c;
+      background: #f3f6fa;
+    }
+
+    body {
+      box-sizing: border-box;
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 32px 18px;
+    }
+
+    main {
+      padding: 28px;
+      border: 1px solid #d8e0ea;
+      border-radius: 12px;
+      background: #fff;
+      box-shadow: 0 8px 26px rgb(26 54 93 / 8%);
+    }
+
+    h1 {
+      margin-top: 0;
+      color: #1b365d;
+      font-size: 1.65rem;
+    }
+
+    .status {
+      margin: 22px 0;
+      padding: 16px;
+      border-radius: 8px;
+      background: #edf2f7;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+
+    .status.valid {
+      color: #17623b;
+      background: #e6f5ec;
+    }
+
+    .status.invalid {
+      color: #9b2525;
+      background: #fff0f0;
+    }
+
+    .details {
+      padding-left: 20px;
+      overflow-wrap: anywhere;
+    }
+
+    .details li {
+      margin: 8px 0;
+    }
+
+    .notice {
+      color: #4a5568;
+      font-size: 0.92rem;
+      line-height: 1.55;
+    }
+
+    input {
+      display: block;
+      margin: 12px 0;
+      max-width: 100%;
+    }
+
+    code {
+      overflow-wrap: anywhere;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Verifikasi Tanda Tangan Digital</h1>
+    <p>Periksa integritas PDF dan tanda tangan ECDSA P-256 / SHA-256 langsung di browser.</p>
+
+    <section aria-live="polite">
+      <div id="status" class="status">Menunggu dokumen atau tautan verifikasi.</div>
+      <ul id="details" class="details"></ul>
+    </section>
+
+    <h2>Verifikasi file PDF</h2>
+    <p>Pilih PDF bertanda tangan. Pemeriksaan dilakukan secara lokal di browser.</p>
+    <label for="pdf-file">Berkas PDF</label>
+    <input id="pdf-file" type="file" accept="application/pdf,.pdf">
+
+    <p class="notice">
+      Portal memercayai public key yang diterbitkan bersama situs ini. Untuk keperluan resmi,
+      bandingkan fingerprint kunci melalui kanal tepercaya. Pemeriksaan QR memvalidasi
+      tanda tangan atas hash yang tercatat; unggah PDF untuk memastikan hash file cocok.
+      Berkas tidak dikirim ke server.
+    </p>
+  </main>
+
+  <script>
+    "use strict";
+
+    const SIGNATURE_MARKER = new TextEncoder().encode(
+      "\n%%ECDSA_DIGITAL_SIGNATURE_BLOCK%%\n"
+    );
+    const SIGNED_METADATA_MARKER = new TextEncoder().encode(
+      "\n%%ECDSA_SIGNED_METADATA%%\n"
+    );
+    const EXPECTED_ALGORITHM = "ECDSA-SECP256R1-SHA256";
+    const SIGNED_METADATA_FIELDS = [
+      "signer",
+      "algorithm",
+      "timestamp",
+      "source_sha256",
+      "document_sha256",
+      "public_key_base64",
+    ];
+    const statusElement = document.getElementById("status");
+    const detailsElement = document.getElementById("details");
+
+    function setStatus(message, kind, rows) {
+      statusElement.textContent = message;
+      statusElement.className = `status ${kind || ""}`;
+      detailsElement.replaceChildren();
+      (rows || []).forEach(([label, value]) => {
+        const row = document.createElement("li");
+        row.textContent = `${label}: ${value}`;
+        detailsElement.appendChild(row);
+      });
+    }
+
+    function findLastSequence(data, sequence) {
+      for (let start = data.length - sequence.length; start >= 0; start -= 1) {
+        let matches = true;
+        for (let offset = 0; offset < sequence.length; offset += 1) {
+          if (data[start + offset] !== sequence[offset]) {
+            matches = false;
+            break;
+          }
+        }
+        if (matches) return start;
+      }
+      return -1;
+    }
+
+    function decodeBase64(value) {
+      const binary = atob(value);
+      return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    }
+
+    function derSignatureToRaw(signature) {
+      const der = new Uint8Array(signature);
+      let offset = 0;
+
+      function readLength() {
+        if (offset >= der.length) throw new Error("Panjang tanda tangan DER tidak valid.");
+        const first = der[offset++];
+        if (first < 0x80) return first;
+        const byteCount = first & 0x7f;
+        if (byteCount === 0 || byteCount > 2 || offset + byteCount > der.length) {
+          throw new Error("Panjang tanda tangan DER tidak valid.");
+        }
+        let length = 0;
+        for (let index = 0; index < byteCount; index += 1) {
+          length = (length * 256) + der[offset++];
+        }
+        return length;
+      }
+
+      if (der[offset++] !== 0x30) throw new Error("Format tanda tangan ECDSA tidak valid.");
+      const sequenceLength = readLength();
+      if (offset + sequenceLength !== der.length || der[offset++] !== 0x02) {
+        throw new Error("Format tanda tangan ECDSA tidak valid.");
+      }
+      const rLength = readLength();
+      const r = der.slice(offset, offset + rLength);
+      offset += rLength;
+      if (der[offset++] !== 0x02) throw new Error("Format tanda tangan ECDSA tidak valid.");
+      const sLength = readLength();
+      const s = der.slice(offset, offset + sLength);
+      offset += sLength;
+      if (offset !== der.length) throw new Error("Format tanda tangan ECDSA tidak valid.");
+
+      function toFixedWidthInteger(integer) {
+        let first = 0;
+        while (first < integer.length - 1 && integer[first] === 0) first += 1;
+        const value = integer.slice(first);
+        if (value.length > 32) throw new Error("Nilai tanda tangan ECDSA terlalu panjang.");
+        const result = new Uint8Array(32);
+        result.set(value, 32 - value.length);
+        return result;
+      }
+
+      const raw = new Uint8Array(64);
+      raw.set(toFixedWidthInteger(r), 0);
+      raw.set(toFixedWidthInteger(s), 32);
+      return raw;
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    function sameBytes(left, right) {
+      return left.length === right.length && left.every((byte, index) => byte === right[index]);
+    }
+
+    async function loadTrustedPublicKey() {
+      const response = await fetch("public_key.pem", { cache: "no-store" });
+      if (!response.ok) throw new Error("Public key tepercaya tidak dapat dimuat dari situs.");
+      const pem = await response.text();
+      const base64 = pem
+        .replace(/-----BEGIN PUBLIC KEY-----/g, "")
+        .replace(/-----END PUBLIC KEY-----/g, "")
+        .replace(/\s/g, "");
+      return {
+        pemBytes: new TextEncoder().encode(pem),
+        key: await crypto.subtle.importKey(
+          "spki",
+          decodeBase64(base64),
+          { name: "ECDSA", namedCurve: "P-256" },
+          false,
+          ["verify"]
+        ),
+      };
+    }
+
+    async function verifyPacketSignature(packet, trusted) {
+      if (
+        !packet ||
+        typeof packet !== "object" ||
+        packet.algorithm !== EXPECTED_ALGORITHM ||
+        SIGNED_METADATA_FIELDS.some((field) => typeof packet[field] !== "string")
+      ) {
+        throw new Error("Algoritma atau paket tanda tangan tidak sesuai.");
+      }
+
+      const embeddedPublicKey = decodeBase64(packet.public_key_base64);
+      if (!sameBytes(embeddedPublicKey, trusted.pemBytes)) {
+        throw new Error("Public key pada paket tidak cocok dengan public key tepercaya situs.");
+      }
+
+      const signedMetadata = {};
+      SIGNED_METADATA_FIELDS.forEach((field) => {
+        signedMetadata[field] = packet[field];
+      });
+      const metadataBytes = new TextEncoder().encode(JSON.stringify(signedMetadata));
+      const signatureInput = new Uint8Array(
+        SIGNED_METADATA_MARKER.length + metadataBytes.length
+      );
+      signatureInput.set(SIGNED_METADATA_MARKER, 0);
+      signatureInput.set(metadataBytes, SIGNED_METADATA_MARKER.length);
+      const signatureValid = await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        trusted.key,
+        derSignatureToRaw(decodeBase64(packet.signature_base64)),
+        signatureInput
+      );
+      if (!signatureValid) throw new Error("Tanda tangan ECDSA tidak valid.");
+    }
+
+    async function verifyPdfBytes(pdfBytes, trusted) {
+      const markerIndex = findLastSequence(pdfBytes, SIGNATURE_MARKER);
+      if (markerIndex < 0) throw new Error("Blok tanda tangan tidak ditemukan pada PDF.");
+
+      const signedContent = pdfBytes.subarray(0, markerIndex);
+      const packetBytes = pdfBytes.subarray(markerIndex + SIGNATURE_MARKER.length);
+      const packet = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(packetBytes));
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", signedContent));
+      const digestHex = bytesToHex(digest);
+      if (digestHex !== packet.document_sha256) {
+        throw new Error("Hash PDF tidak cocok; berkas mungkin telah diubah.");
+      }
+
+      await verifyPacketSignature(packet, trusted);
+
+      return { packet, digestHex };
+    }
+
+    async function verifyAutomaticLink() {
+      const query = new URLSearchParams(window.location.search);
+      const trusted = await loadTrustedPublicKey();
+      const response = await fetch("CV_Signature.json", { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error("Berkas verifikasi belum tersedia di situs GitHub Pages.");
+      }
+
+      const packet = await response.json();
+      await verifyPacketSignature(packet, trusted);
+
+      if (
+        query.get("signer") !== packet.signer ||
+        query.get("time") !== packet.timestamp ||
+        query.get("hash") !== packet.source_sha256
+      ) {
+        throw new Error("Data pada URL QR tidak cocok dengan dokumen yang ditandatangani.");
+      }
+
+      setStatus("DOKUMEN TERDAFTAR & TERVERIFIKASI", "valid", [
+        ["Penanda tangan", packet.signer],
+        ["Waktu tanda tangan", packet.timestamp],
+        ["SHA-256 sumber", packet.source_sha256],
+        ["SHA-256 PDF bertanda tangan", packet.document_sha256],
+        ["Algoritma", packet.algorithm],
+      ]);
+    }
+
+    document.getElementById("pdf-file").addEventListener("change", async (event) => {
+      const file = event.target.files[0];
+      if (!file) return;
+      setStatus("Memeriksa tanda tangan PDF...", "");
+      try {
+        const trusted = await loadTrustedPublicKey();
+        const { packet, digestHex } = await verifyPdfBytes(
+          new Uint8Array(await file.arrayBuffer()),
+          trusted
+        );
+        setStatus("VALID — dokumen utuh dan tanda tangan cocok.", "valid", [
+          ["Nama file", file.name],
+          ["Penanda tangan", packet.signer],
+          ["Waktu tanda tangan", packet.timestamp],
+          ["SHA-256 PDF", digestHex],
+          ["Algoritma", packet.algorithm],
+        ]);
+      } catch (error) {
+        setStatus(`INVALID — ${error.message}`, "invalid");
+      }
+    });
+
+    if (new URLSearchParams(window.location.search).has("hash")) {
+      setStatus("Memverifikasi dokumen yang dirujuk oleh QR...", "");
+      verifyAutomaticLink().catch((error) => {
+        setStatus(`VERIFIKASI GAGAL — ${error.message}`, "invalid");
+      });
+    }
+  </script>
+</body>
+</html>
